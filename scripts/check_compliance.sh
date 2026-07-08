@@ -59,10 +59,50 @@ fmt_date() {
   echo "${1%%T*}"
 }
 
+# Downloads a GitHub zipball and replaces the contents of action_dir with it.
+# GitHub zips always contain a single top-level directory (owner-repo-sha/);
+# we copy its contents into action_dir so the runner picks up the new code.
+replace_action() {
+  local action_dir="$1" download_url="$2" action_name="$3"
+  local tmp_zip tmp_extract inner_dir
+
+  echo "  replacing: $action_dir"
+
+  tmp_zip=$(mktemp)
+  tmp_extract=$(mktemp -d)
+
+  if ! curl -s -L -f -o "$tmp_zip" \
+      -H "Authorization: Bearer $GITHUB_TOKEN" \
+      "$download_url"; then
+    echo "::warning::[$action_name] Failed to download compliant version zip from $download_url"
+    rm -f "$tmp_zip"; rm -rf "$tmp_extract"
+    return 1
+  fi
+
+  if ! unzip -q "$tmp_zip" -d "$tmp_extract" 2>/dev/null; then
+    echo "::warning::[$action_name] Failed to extract downloaded zip"
+    rm -f "$tmp_zip"; rm -rf "$tmp_extract"
+    return 1
+  fi
+
+  inner_dir=$(find "$tmp_extract" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | head -1)
+  if [[ -z "$inner_dir" ]]; then
+    echo "::warning::[$action_name] Unexpected zip structure — no inner directory found"
+    rm -f "$tmp_zip"; rm -rf "$tmp_extract"
+    return 1
+  fi
+
+  find "$action_dir" -mindepth 1 -delete
+  cp -r "$inner_dir/." "$action_dir/"
+
+  rm -f "$tmp_zip"; rm -rf "$tmp_extract"
+  echo "  replaced successfully"
+}
+
 # ── curation check (SHA) ─────────────────────────────────────────────────────
 
 curation_check() {
-  local action_name="$1" owner="$2" repo="$3" sha="$4"
+  local action_name="$1" owner="$2" repo="$3" sha="$4" action_dir="$5"
   local short; short=$(short_sha "$sha")
 
   echo "  type: SHA → POST /api/curation"
@@ -103,6 +143,7 @@ curation_check() {
 
   case "$status_code" in
     200)
+      replace_action "$action_dir" "$download_url" "$action_name"
       echo "::notice::[$action_name@${short}…] approved"
       trow "| \`$action_name\` | \`${short}…\` | SHA | ✅ Approved | Committed $(fmt_date "$release_date") |"
       detail ""
@@ -112,8 +153,8 @@ curation_check() {
       detail "|-------|-------|"
       detail "| Type | SHA (pinned commit) |"
       detail "| Commit date | \`$release_date\` |"
-      detail "| Download URL | \`$download_url\` |"
       detail "| Policy | Immaturity (min age ${MIN_AGE_DAYS}d) — **passed** |"
+      detail "| Replaced with | \`${short}…\` (same SHA, verified compliant) |"
       detail ""
       detail "</details>"
       ;;
@@ -154,7 +195,7 @@ curation_check() {
 # ── versions check (tag or branch) ───────────────────────────────────────────
 
 versions_check() {
-  local action_name="$1" ref="$2" kind="$3"
+  local action_name="$1" ref="$2" kind="$3" action_dir="$4"
 
   echo "  type: $kind → POST /api/versions"
 
@@ -244,6 +285,7 @@ versions_check() {
     resolved_label="Branch \`$ref\` resolved to commit \`$latest_version\` as the latest policy-compliant commit ($(fmt_date "$latest_date"))."
   fi
 
+  replace_action "$action_dir" "$latest_url" "$action_name"
   echo "::notice::[$action_name@$ref] approved — $notes_col"
   trow "| \`$action_name\` | \`$ref\` | $kind_label | ✅ Approved | $notes_col |"
 
@@ -257,7 +299,7 @@ versions_check() {
   detail "| Resolved version | \`$latest_version\` |"
   detail "| Release / commit date | $(fmt_date "$latest_date") |"
   detail "| Policy | Immaturity (min age ${MIN_AGE_DAYS}d) — **passed** |"
-  detail "| Download | [zip]($latest_url) |"
+  detail "| Replaced with | \`$latest_version\` ✅ |"
   detail ""
   detail "</details>"
 }
@@ -265,18 +307,18 @@ versions_check() {
 # ── per-action dispatcher ────────────────────────────────────────────────────
 
 check_action() {
-  local owner="$1" repo="$2" ref="$3"
+  local owner="$1" repo="$2" ref="$3" action_dir="$4"
   local action_name="$owner/$repo"
 
   echo ""
   echo "Checking: $action_name @ $ref"
 
   if is_sha "$ref"; then
-    curation_check "$action_name" "$owner" "$repo" "$ref"
+    curation_check "$action_name" "$owner" "$repo" "$ref" "$action_dir"
   elif is_version_tag "$ref"; then
-    versions_check "$action_name" "$ref" "tag"
+    versions_check "$action_name" "$ref" "tag" "$action_dir"
   else
-    versions_check "$action_name" "$ref" "branch"
+    versions_check "$action_name" "$ref" "branch" "$action_dir"
   fi
 }
 
@@ -326,7 +368,7 @@ while IFS= read -r action_dir; do
     fi
   fi
 
-  check_action "$owner" "$repo" "$ref"
+  check_action "$owner" "$repo" "$ref" "$action_dir"
 
 done < <(find "$ACTIONS_DIR" -mindepth 3 -maxdepth 3 -type d 2>/dev/null | sort)
 
