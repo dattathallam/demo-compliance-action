@@ -233,6 +233,10 @@ versions_check() {
   versions_json=$(cat "$tmp_body")
   rm -f "$tmp_body"
 
+  local current_version current_date
+  current_version=$(echo "$versions_json" | jq -r '.currentLatest.version // ""')
+  current_date=$(echo "$versions_json" | jq -r '.currentLatest.releaseDate // ""')
+
   local latest_version latest_date latest_url
   latest_version=$(echo "$versions_json" | jq -r '.versions[0].version // ""')
   latest_date=$(echo "$versions_json" | jq -r '.versions[0].releaseDate // ""')
@@ -249,7 +253,9 @@ versions_check() {
 
   if [[ "$count" -eq 0 ]]; then
     echo "::error::[$action_name@$ref] REJECTED — no policy-compliant versions found"
-    trow "| \`$action_name\` | \`$ref\` | $kind_label | ❌ Rejected | All resolved versions failed immaturity policy (min ${MIN_AGE_DAYS}d) |"
+    local cur_note=""
+    [[ -n "$current_version" ]] && cur_note=" (runner had: \`$current_version\` — $(fmt_date "$current_date"))"
+    trow "| \`$action_name\` | \`$ref\` | $kind_label | ❌ Rejected | No compliant version found${cur_note} |"
 
     detail ""
     detail "<details open><summary><b><code>$action_name</code> @ <code>$ref</code></b> ($kind_label) — ❌ Rejected</summary>"
@@ -274,14 +280,22 @@ versions_check() {
 
   local notes_col resolved_label
   if [[ "$kind" == "tag" && ! "$ref" =~ \. ]]; then
-    notes_col="Latest: \`$latest_version\` ($(fmt_date "$latest_date"))"
+    if [[ "$current_version" != "$latest_version" && -n "$current_version" ]]; then
+      notes_col="Runner had: \`$current_version\` ($(fmt_date "$current_date")) → Pinned to: \`$latest_version\` ($(fmt_date "$latest_date"))"
+    else
+      notes_col="Runner had: \`$current_version\` → Compliant: \`$latest_version\` ($(fmt_date "$latest_date"))"
+    fi
     resolved_label="Floating tag \`$ref\` resolved to \`$latest_version\` as the latest policy-compliant release ($(fmt_date "$latest_date"))."
   elif [[ "$kind" == "tag" ]]; then
-    notes_col="Released $(fmt_date "$latest_date")"
+    notes_col="Runner had: \`$current_version\` ($(fmt_date "$current_date")) — Compliant ✅"
     resolved_label="Specific tag \`$ref\` is policy-compliant. Released $(fmt_date "$latest_date") (min age: ${MIN_AGE_DAYS}d)."
   else
-    local short_ver="${latest_version:0:8}"
-    notes_col="Latest commit: \`${short_ver}…\` ($(fmt_date "$latest_date"))"
+    local short_cur="${current_version:0:8}" short_pin="${latest_version:0:8}"
+    if [[ "$current_version" != "$latest_version" && -n "$current_version" ]]; then
+      notes_col="Runner had: \`${short_cur}…\` ($(fmt_date "$current_date")) → Pinned to: \`${short_pin}…\` ($(fmt_date "$latest_date"))"
+    else
+      notes_col="Runner had: \`${short_cur}…\` → Compliant: \`${short_pin}…\` ($(fmt_date "$latest_date"))"
+    fi
     resolved_label="Branch \`$ref\` resolved to commit \`$latest_version\` as the latest policy-compliant commit ($(fmt_date "$latest_date"))."
   fi
 
@@ -296,8 +310,8 @@ versions_check() {
   detail ""
   detail "| Field | Value |"
   detail "|-------|-------|"
-  detail "| Resolved version | \`$latest_version\` |"
-  detail "| Release / commit date | $(fmt_date "$latest_date") |"
+  detail "| Runner had (latest) | \`$current_version\` ($(fmt_date "$current_date")) |"
+  detail "| Pinned to (compliant) | \`$latest_version\` ($(fmt_date "$latest_date")) |"
   detail "| Policy | Immaturity (min age ${MIN_AGE_DAYS}d) — **passed** |"
   detail "| Replaced with | \`$latest_version\` ✅ |"
   detail ""
