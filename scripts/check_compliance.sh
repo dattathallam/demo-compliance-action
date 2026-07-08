@@ -192,6 +192,11 @@ versions_check() {
   versions_json=$(cat "$tmp_body")
   rm -f "$tmp_body"
 
+  local latest_version latest_date latest_url
+  latest_version=$(echo "$versions_json" | jq -r '.versions[0].version // ""')
+  latest_date=$(echo "$versions_json" | jq -r '.versions[0].releaseDate // ""')
+  latest_url=$(echo "$versions_json" | jq -r '.versions[0].downloadUrl // ""')
+
   local kind_label
   if [[ "$kind" == "tag" ]] && [[ "$ref" =~ \. ]]; then
     kind_label="Specific tag"
@@ -226,30 +231,33 @@ versions_check() {
     return
   fi
 
-  echo "::notice::[$action_name@$ref] approved ($count compliant version(s))"
-  trow "| \`$action_name\` | \`$ref\` | $kind_label | ✅ Approved | $count compliant version(s) |"
+  local notes_col resolved_label
+  if [[ "$kind" == "tag" && ! "$ref" =~ \. ]]; then
+    notes_col="Latest: \`$latest_version\` ($(fmt_date "$latest_date"))"
+    resolved_label="Floating tag \`$ref\` resolved to \`$latest_version\` as the latest policy-compliant release ($(fmt_date "$latest_date"))."
+  elif [[ "$kind" == "tag" ]]; then
+    notes_col="Released $(fmt_date "$latest_date")"
+    resolved_label="Specific tag \`$ref\` is policy-compliant. Released $(fmt_date "$latest_date") (min age: ${MIN_AGE_DAYS}d)."
+  else
+    local short_ver="${latest_version:0:8}"
+    notes_col="Latest commit: \`${short_ver}…\` ($(fmt_date "$latest_date"))"
+    resolved_label="Branch \`$ref\` resolved to commit \`$latest_version\` as the latest policy-compliant commit ($(fmt_date "$latest_date"))."
+  fi
+
+  echo "::notice::[$action_name@$ref] approved — $notes_col"
+  trow "| \`$action_name\` | \`$ref\` | $kind_label | ✅ Approved | $notes_col |"
 
   detail ""
   detail "<details><summary><b><code>$action_name</code> @ <code>$ref</code></b> ($kind_label) — ✅ Approved</summary>"
   detail ""
-
-  if [[ "$kind" == "tag" && ! "$ref" =~ \. ]]; then
-    detail "Floating tag \`$ref\` resolved to **$count** policy-compliant release(s)."
-    detail "The server fetched all \`${ref}.*\` releases and applied the immaturity policy (min age: ${MIN_AGE_DAYS}d)."
-  elif [[ "$kind" == "tag" ]]; then
-    detail "Specific tag \`$ref\` is policy-compliant (min age: ${MIN_AGE_DAYS}d)."
-  else
-    detail "Branch \`$ref\` — **$count** of the 10 most recent commits passed the immaturity policy (min age: ${MIN_AGE_DAYS}d)."
-  fi
-
+  detail "$resolved_label"
   detail ""
-  detail "| Version | Release / Commit Date | Download |"
-  detail "|---------|----------------------|----------|"
-
-  while IFS=$'\t' read -r ver rel_date url; do
-    detail "| \`$ver\` | $(fmt_date "$rel_date") | [zip]($url) |"
-  done < <(echo "$versions_json" | jq -r '.versions[] | [.version, .releaseDate, .downloadUrl] | @tsv')
-
+  detail "| Field | Value |"
+  detail "|-------|-------|"
+  detail "| Resolved version | \`$latest_version\` |"
+  detail "| Release / commit date | $(fmt_date "$latest_date") |"
+  detail "| Policy | Immaturity (min age ${MIN_AGE_DAYS}d) — **passed** |"
+  detail "| Download | [zip]($latest_url) |"
   detail ""
   detail "</details>"
 }
