@@ -1,0 +1,43 @@
+name: 'Test Compliance'
+description: >
+  Scans all GitHub Actions downloaded by the runner under _work/_actions
+  and enforces version compliance via the mock compliance server.
+  Blocks the workflow if any action fails the policy check.
+
+inputs:
+  mock_server_url:
+    description: 'Base URL of the compliance mock server (e.g. http://localhost:8080)'
+    required: true
+  github_token:
+    description: 'GitHub token used to fetch action metadata from the GitHub API'
+    required: false
+    default: ${{ github.token }}
+  fail_on_violation:
+    description: 'Exit with a non-zero code when any policy violation is found'
+    required: false
+    default: 'true'
+  min_age_days:
+    description: >
+      Minimum version age in days before it is considered policy-compliant.
+      Sent to the server as the X-Immaturity-Days header, overriding the server's
+      IMMATURITY_DAYS environment variable for this run.
+    required: false
+    default: '7'
+
+outputs:
+  violations_found:
+    description: '"true" if any policy violations were detected, "false" otherwise'
+    value: ${{ steps.check.outputs.violations_found }}
+
+runs:
+  using: composite
+  steps:
+    - name: Check action compliance
+      id: check
+      shell: bash
+      env:
+        INPUT_MOCK_SERVER_URL: ${{ inputs.mock_server_url }}
+        INPUT_GITHUB_TOKEN: ${{ inputs.github_token }}
+        INPUT_FAIL_ON_VIOLATION: ${{ inputs.fail_on_violation }}
+        INPUT_MIN_AGE_DAYS: ${{ inputs.min_age_days }}
+      run: bash "${{ github.action_path }}/scripts/check_compliance.sh"
