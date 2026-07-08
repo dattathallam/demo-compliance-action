@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Scans _work/_actions on the GitHub Actions runner and checks every action
-# (except self) against the compliance mock server.
+# that is directly referenced in the calling workflow (except self) against
+# the compliance mock server. Transitive dependencies pulled in by composite
+# actions are skipped.
 #
 # Version routing:
 #   SHA (40 hex chars) → POST /api/curation   (direct policy check on that commit)
@@ -336,6 +338,42 @@ check_action() {
   fi
 }
 
+# ── direct-action set ────────────────────────────────────────────────────────
+# Fetch the calling workflow file from the GitHub API and extract every
+# "uses: owner/repo@ref" line.  Only entries in this set will be evaluated;
+# transitive dependencies pulled in by composite actions are skipped.
+#
+# GITHUB_WORKFLOW_REF = "owner/repo/.github/workflows/file.yml@refs/heads/main"
+build_direct_action_set() {
+  local wf_ref="${GITHUB_WORKFLOW_REF:-}"
+  if [[ -z "$wf_ref" ]]; then
+    echo ""
+    return
+  fi
+
+  local wf_repo wf_path wf_git_ref
+  wf_repo="$(echo "$wf_ref"    | awk -F'/' '{print $1"/"$2}')"
+  wf_path="$(echo "$wf_ref"    | sed 's|^[^/]*/[^/]*/||; s|@.*$||')"
+  wf_git_ref="$(echo "$wf_ref" | awk -F'@' '{print $2}')"
+
+  GH_TOKEN="$GITHUB_TOKEN" gh api \
+    "repos/${wf_repo}/contents/${wf_path}?ref=${wf_git_ref}" \
+    --jq '.content' 2>/dev/null \
+    | base64 -d \
+    | grep -E '^\s+uses:\s+[^#]' \
+    | sed 's/.*uses:[[:space:]]*//' \
+    | tr -d '"'"'" \
+    | grep -v '^$' \
+    | sort -u
+}
+
+DIRECT_ACTIONS="$(build_direct_action_set)"
+
+is_direct_action() {
+  local owner="$1" repo="$2" ref="$3"
+  echo "$DIRECT_ACTIONS" | grep -qF "${owner}/${repo}@${ref}"
+}
+
 # ── main ─────────────────────────────────────────────────────────────────────
 
 if [[ ! -d "$ACTIONS_DIR" ]]; then
@@ -380,6 +418,13 @@ while IFS= read -r action_dir; do
       echo "Skipping self (path): $owner/$repo@$ref"
       continue
     fi
+  fi
+
+  # Skip transitive dependencies — only evaluate actions directly referenced
+  # in the calling workflow's uses: fields.
+  if [[ -n "$DIRECT_ACTIONS" ]] && ! is_direct_action "$owner" "$repo" "$ref"; then
+    echo "Skipping transitive dependency: $owner/$repo@$ref"
+    continue
   fi
 
   check_action "$owner" "$repo" "$ref" "$action_dir"
