@@ -299,10 +299,23 @@ while IFS= read -r action_dir; do
   repo="${parts[1]}"
   ref="${parts[2]}"
 
+  # Primary exclusion: env-var identity set by GitHub from the uses: field.
   if [[ "$owner" == "$SELF_OWNER" && "$repo" == "$SELF_REPO" && "$ref" == "$SELF_REF" ]]; then
-    echo ""
-    echo "Skipping self: $owner/$repo@$ref"
+    echo "Skipping self (identity): $owner/$repo@$ref"
     continue
+  fi
+
+  # Fallback exclusion: compare filesystem paths.
+  # GITHUB_ACTION_REPOSITORY/REF can be unset inside composite shell steps;
+  # GITHUB_ACTION_PATH is always set and resolves to the action's root directory,
+  # which is the same path that find returns for this action's entry.
+  if [[ -n "${GITHUB_ACTION_PATH:-}" ]]; then
+    self_path="$(realpath "${GITHUB_ACTION_PATH}" 2>/dev/null || echo "${GITHUB_ACTION_PATH}")"
+    this_path="$(realpath "${action_dir}"          2>/dev/null || echo "${action_dir}")"
+    if [[ "$self_path" == "$this_path" || "$self_path" == "$this_path/"* ]]; then
+      echo "Skipping self (path): $owner/$repo@$ref"
+      continue
+    fi
   fi
 
   check_action "$owner" "$repo" "$ref"
