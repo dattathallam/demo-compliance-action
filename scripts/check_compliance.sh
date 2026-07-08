@@ -104,8 +104,10 @@ replace_action() {
 # ── curation check (SHA) ─────────────────────────────────────────────────────
 
 curation_check() {
-  local action_name="$1" owner="$2" repo="$3" sha="$4" action_dir="$5"
+  local action_name="$1" owner="$2" repo="$3" sha="$4" action_dir="$5" parent_note="${6:-}"
   local short; short=$(short_sha "$sha")
+  local dep_suffix=""
+  [[ -n "$parent_note" ]] && dep_suffix=" · $parent_note"
 
   echo "  type: SHA → POST /api/curation"
 
@@ -115,7 +117,7 @@ curation_check() {
       "repos/$owner/$repo/commits/$sha" \
       --jq '.commit.committer.date' 2>/dev/null); then
     echo "::error::[$action_name] Could not fetch commit info for $short…"
-    trow "| \`$action_name\` | \`${short}…\` | SHA | ❌ Error | Could not fetch commit metadata |"
+    trow "| \`$action_name\` | \`${short}…\` | SHA | ❌ Error | Could not fetch commit metadata${dep_suffix} |"
     detail ""
     detail "<details><summary><b><code>$action_name</code> @ <code>${short}…</code></b> — ❌ Error</summary>"
     detail ""
@@ -147,7 +149,7 @@ curation_check() {
     200)
       replace_action "$action_dir" "$download_url" "$action_name"
       echo "::notice::[$action_name@${short}…] approved"
-      trow "| \`$action_name\` | \`${short}…\` | SHA | ✅ Approved | Committed $(fmt_date "$release_date") |"
+      trow "| \`$action_name\` | \`${short}…\` | SHA | ✅ Approved | Committed $(fmt_date "$release_date")${dep_suffix} |"
       detail ""
       detail "<details><summary><b><code>$action_name</code> @ <code>${short}…</code></b> — ✅ Approved</summary>"
       detail ""
@@ -157,6 +159,7 @@ curation_check() {
       detail "| Commit date | \`$release_date\` |"
       detail "| Policy | Immaturity (min age ${MIN_AGE_DAYS}d) — **passed** |"
       detail "| Replaced with | \`${short}…\` (same SHA, verified compliant) |"
+      [[ -n "$parent_note" ]] && detail "| Brought in by | $parent_note |"
       detail ""
       detail "</details>"
       ;;
@@ -164,7 +167,7 @@ curation_check() {
       local reason
       reason=$(jq -r '.reason // "policy rejected"' "$tmp_body" 2>/dev/null || echo "policy rejected")
       echo "::error::[$action_name@${short}…] REJECTED — $reason"
-      trow "| \`$action_name\` | \`${short}…\` | SHA | ❌ Rejected | $reason |"
+      trow "| \`$action_name\` | \`${short}…\` | SHA | ❌ Rejected | $reason${dep_suffix} |"
       detail ""
       detail "<details open><summary><b><code>$action_name</code> @ <code>${short}…</code></b> — ❌ Rejected</summary>"
       detail ""
@@ -172,16 +175,16 @@ curation_check() {
       detail "|-------|-------|"
       detail "| Type | SHA (pinned commit) |"
       detail "| Commit date | \`$release_date\` |"
-      detail "| Download URL | \`$download_url\` |"
       detail "| Policy | Immaturity (min age ${MIN_AGE_DAYS}d) — **failed** |"
       detail "| Reason | $reason |"
+      [[ -n "$parent_note" ]] && detail "| Brought in by | $parent_note |"
       detail ""
       detail "</details>"
       VIOLATIONS_FOUND=true
       ;;
     *)
       echo "::warning::[$action_name@${short}…] curation API returned HTTP $status_code"
-      trow "| \`$action_name\` | \`${short}…\` | SHA | ⚠️ Error | Curation API HTTP $status_code |"
+      trow "| \`$action_name\` | \`${short}…\` | SHA | ⚠️ Error | Curation API HTTP $status_code${dep_suffix} |"
       detail ""
       detail "<details><summary><b><code>$action_name</code> @ <code>${short}…</code></b> — ⚠️ Error</summary>"
       detail ""
@@ -197,7 +200,9 @@ curation_check() {
 # ── versions check (tag or branch) ───────────────────────────────────────────
 
 versions_check() {
-  local action_name="$1" ref="$2" kind="$3" action_dir="$4"
+  local action_name="$1" ref="$2" kind="$3" action_dir="$4" parent_note="${5:-}"
+  local dep_suffix=""
+  [[ -n "$parent_note" ]] && dep_suffix=" · $parent_note"
 
   echo "  type: $kind → POST /api/versions"
 
@@ -257,7 +262,7 @@ versions_check() {
     echo "::error::[$action_name@$ref] REJECTED — no policy-compliant versions found"
     local cur_note=""
     [[ -n "$current_version" ]] && cur_note=" (runner had: \`$current_version\` — $(fmt_date "$current_date"))"
-    trow "| \`$action_name\` | \`$ref\` | $kind_label | ❌ Rejected | No compliant version found${cur_note} |"
+    trow "| \`$action_name\` | \`$ref\` | $kind_label | ❌ Rejected | No compliant version found${cur_note}${dep_suffix} |"
 
     detail ""
     detail "<details open><summary><b><code>$action_name</code> @ <code>$ref</code></b> ($kind_label) — ❌ Rejected</summary>"
@@ -303,7 +308,7 @@ versions_check() {
 
   replace_action "$action_dir" "$latest_url" "$action_name"
   echo "::notice::[$action_name@$ref] approved — $notes_col"
-  trow "| \`$action_name\` | \`$ref\` | $kind_label | ✅ Approved | $notes_col |"
+  trow "| \`$action_name\` | \`$ref\` | $kind_label | ✅ Approved | ${notes_col}${dep_suffix} |"
 
   detail ""
   detail "<details><summary><b><code>$action_name</code> @ <code>$ref</code></b> ($kind_label) — ✅ Approved</summary>"
@@ -316,6 +321,7 @@ versions_check() {
   detail "| Pinned to (compliant) | \`$latest_version\` ($(fmt_date "$latest_date")) |"
   detail "| Policy | Immaturity (min age ${MIN_AGE_DAYS}d) — **passed** |"
   detail "| Replaced with | \`$latest_version\` ✅ |"
+  [[ -n "$parent_note" ]] && detail "| Brought in by | $parent_note |"
   detail ""
   detail "</details>"
 }
@@ -323,25 +329,25 @@ versions_check() {
 # ── per-action dispatcher ────────────────────────────────────────────────────
 
 check_action() {
-  local owner="$1" repo="$2" ref="$3" action_dir="$4"
+  local owner="$1" repo="$2" ref="$3" action_dir="$4" parent_note="${5:-}"
   local action_name="$owner/$repo"
 
   echo ""
   echo "Checking: $action_name @ $ref"
 
   if is_sha "$ref"; then
-    curation_check "$action_name" "$owner" "$repo" "$ref" "$action_dir"
+    curation_check "$action_name" "$owner" "$repo" "$ref" "$action_dir" "$parent_note"
   elif is_version_tag "$ref"; then
-    versions_check "$action_name" "$ref" "tag" "$action_dir"
+    versions_check "$action_name" "$ref" "tag" "$action_dir" "$parent_note"
   else
-    versions_check "$action_name" "$ref" "branch" "$action_dir"
+    versions_check "$action_name" "$ref" "branch" "$action_dir" "$parent_note"
   fi
 }
 
 # ── direct-action set ────────────────────────────────────────────────────────
 # Fetch the calling workflow file from the GitHub API and extract every
-# "uses: owner/repo@ref" line.  Only entries in this set will be evaluated;
-# transitive dependencies pulled in by composite actions are skipped.
+# "uses: owner/repo@ref" line.  Entries not in this set are transitive
+# dependencies; they are still evaluated but annotated with their parent.
 #
 # GITHUB_WORKFLOW_REF = "owner/repo/.github/workflows/file.yml@refs/heads/main"
 build_direct_action_set() {
@@ -372,6 +378,29 @@ DIRECT_ACTIONS="$(build_direct_action_set)"
 is_direct_action() {
   local owner="$1" repo="$2" ref="$3"
   echo "$DIRECT_ACTIONS" | grep -qF "${owner}/${repo}@${ref}"
+}
+
+# Search each direct action's downloaded action.yml for a "uses: owner/repo@"
+# reference.  Returns the first matching direct action's owner/repo@ref, which
+# is the parent that pulled in the transitive dependency.
+find_parent() {
+  local dep_owner="$1" dep_repo="$2"
+
+  while IFS= read -r direct_ref; do
+    [[ -z "$direct_ref" ]] && continue
+    local d_owner d_rest d_repo d_ref
+    d_owner="${direct_ref%%/*}"
+    d_rest="${direct_ref#*/}"
+    d_repo="${d_rest%@*}"
+    d_ref="${d_rest##*@}"
+
+    local action_yml="${ACTIONS_DIR}/${d_owner}/${d_repo}/${d_ref}/action.yml"
+    if [[ -f "$action_yml" ]] && \
+       grep -qE "uses:[[:space:]]+['\"]?${dep_owner}/${dep_repo}@" "$action_yml" 2>/dev/null; then
+      echo "$direct_ref"
+      return
+    fi
+  done <<< "$DIRECT_ACTIONS"
 }
 
 # ── main ─────────────────────────────────────────────────────────────────────
@@ -420,14 +449,19 @@ while IFS= read -r action_dir; do
     fi
   fi
 
-  # Skip transitive dependencies — only evaluate actions directly referenced
-  # in the calling workflow's uses: fields.
+  # Detect transitive dependencies and find their parent action.
+  parent_note=""
   if [[ -n "$DIRECT_ACTIONS" ]] && ! is_direct_action "$owner" "$repo" "$ref"; then
-    echo "Skipping transitive dependency: $owner/$repo@$ref"
-    continue
+    parent="$(find_parent "$owner" "$repo")"
+    if [[ -n "$parent" ]]; then
+      parent_note="transitive dep of \`$parent\`"
+    else
+      parent_note="transitive dep (parent unknown)"
+    fi
+    echo "  [transitive] $owner/$repo@$ref — $parent_note"
   fi
 
-  check_action "$owner" "$repo" "$ref" "$action_dir"
+  check_action "$owner" "$repo" "$ref" "$action_dir" "$parent_note"
 
 done < <(find "$ACTIONS_DIR" -mindepth 3 -maxdepth 3 -type d 2>/dev/null | sort)
 
