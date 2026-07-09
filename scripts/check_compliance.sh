@@ -329,8 +329,8 @@ versions_check() {
 # ── per-action dispatcher ────────────────────────────────────────────────────
 
 check_action() {
-  local owner="$1" repo="$2" ref="$3" action_dir="$4" parent_note="${5:-}"
-  local action_name="$owner/$repo"
+  local owner="$1" repo="$2" ref="$3" action_dir="$4" parent_note="${5:-}" display_name="${6:-}"
+  local action_name="${display_name:-$owner/$repo}"
 
   echo ""
   echo "Checking: $action_name @ $ref"
@@ -380,27 +380,48 @@ is_direct_action() {
   echo "$DIRECT_ACTIONS" | grep -qF "${owner}/${repo}@${ref}"
 }
 
-# Search each direct action's downloaded action.yml for a "uses: owner/repo@"
-# reference.  Returns the first matching direct action's owner/repo@ref, which
-# is the parent that pulled in the transitive dependency.
-find_parent() {
+# Search ALL downloaded action.yml files for "uses: dep_owner/dep_repo[/@]..."
+# Handles subdirectory refs (e.g. actions/cache/restore@SHA) and transitive
+# deps of transitive deps (not just children of direct actions).
+#
+# Outputs two lines on a match:
+#   line 1: parent "owner/repo@ref"
+#   line 2: actual full ref used by the parent, including any subpath
+#            e.g. "actions/cache/restore@9255dc7a..."
+# Outputs nothing when no parent is found.
+find_parent_and_ref() {
   local dep_owner="$1" dep_repo="$2"
 
-  while IFS= read -r direct_ref; do
-    [[ -z "$direct_ref" ]] && continue
-    local d_owner d_rest d_repo d_ref
-    d_owner="${direct_ref%%/*}"
-    d_rest="${direct_ref#*/}"
-    d_repo="${d_rest%@*}"
-    d_ref="${d_rest##*@}"
+  local dep_dir_prefix="${ACTIONS_DIR}/${dep_owner}/${dep_repo}/"
 
-    local action_yml="${ACTIONS_DIR}/${d_owner}/${d_repo}/${d_ref}/action.yml"
-    if [[ -f "$action_yml" ]] && \
-       grep -qE "uses:[[:space:]]+['\"]?${dep_owner}/${dep_repo}@" "$action_yml" 2>/dev/null; then
-      echo "$direct_ref"
-      return
-    fi
-  done <<< "$DIRECT_ACTIONS"
+  while IFS= read -r yml_file; do
+    # Skip the action's own directory — it can't be its own parent.
+    [[ "$yml_file" == "${dep_dir_prefix}"* ]] && continue
+
+    local matched_line
+    # [/@] matches both direct use (owner/repo@ref) and subpath use (owner/repo/sub@ref)
+    matched_line=$(grep -E "uses:[[:space:]]+['\"]?${dep_owner}/${dep_repo}[/@]" \
+                     "$yml_file" 2>/dev/null | head -1)
+    [[ -z "$matched_line" ]] && continue
+
+    # Extract the full action ref from the uses: line (may include subdirectory)
+    local actual_ref
+    actual_ref=$(echo "$matched_line" | sed "s/.*uses:[[:space:]]*//" | tr -d "'\"" | tr -d ' ')
+
+    # Derive parent owner/repo@ref from the yml file path:
+    #   ACTIONS_DIR/owner/repo/ref[/subpath]/action.yml
+    local rel yml_owner yml_rest yml_repo yml_ref
+    rel="${yml_file#"${ACTIONS_DIR}"/}"
+    yml_owner="${rel%%/*}"
+    yml_rest="${rel#*/}"
+    yml_repo="${yml_rest%%/*}"
+    yml_rest="${yml_rest#*/}"
+    yml_ref="${yml_rest%%/*}"
+
+    echo "${yml_owner}/${yml_repo}@${yml_ref}"
+    echo "$actual_ref"
+    return
+  done < <(find "$ACTIONS_DIR" -name "action.yml" -type f 2>/dev/null | sort)
 }
 
 # ── main ─────────────────────────────────────────────────────────────────────
@@ -449,19 +470,30 @@ while IFS= read -r action_dir; do
     fi
   fi
 
-  # Detect transitive dependencies and find their parent action.
+  # Detect transitive dependencies, find their parent, and resolve the actual
+  # action path (which may include a subdirectory, e.g. actions/cache/restore).
   parent_note=""
+  display_name="$owner/$repo"
   if [[ -n "$DIRECT_ACTIONS" ]] && ! is_direct_action "$owner" "$repo" "$ref"; then
-    parent="$(find_parent "$owner" "$repo")"
+    parent_info="$(find_parent_and_ref "$owner" "$repo")"
+    parent="$(echo "$parent_info" | sed -n '1p')"
+    actual_action_ref="$(echo "$parent_info" | sed -n '2p')"
+
     if [[ -n "$parent" ]]; then
       parent_note="transitive dep of \`$parent\`"
+      # If the parent used a subdirectory ref (e.g. actions/cache/restore@SHA),
+      # show the full path instead of just the repo name.
+      actual_action_path="${actual_action_ref%@*}"
+      if [[ "$actual_action_path" == "$owner/$repo/"* ]]; then
+        display_name="$actual_action_path"
+      fi
     else
       parent_note="transitive dep (parent unknown)"
     fi
-    echo "  [transitive] $owner/$repo@$ref — $parent_note"
+    echo "  [transitive] ${display_name}@$ref — $parent_note"
   fi
 
-  check_action "$owner" "$repo" "$ref" "$action_dir" "$parent_note"
+  check_action "$owner" "$repo" "$ref" "$action_dir" "$parent_note" "$display_name"
 
 done < <(find "$ACTIONS_DIR" -mindepth 3 -maxdepth 3 -type d 2>/dev/null | sort)
 
