@@ -421,7 +421,7 @@ find_parent_and_ref() {
     echo "${yml_owner}/${yml_repo}@${yml_ref}"
     echo "$actual_ref"
     return
-  done < <(find "$ACTIONS_DIR" -name "action.yml" -type f 2>/dev/null | sort)
+  done < <(find "$ACTIONS_DIR" \( -name "action.yml" -o -name "action.yaml" \) -type f 2>/dev/null | sort)
 }
 
 # ── main ─────────────────────────────────────────────────────────────────────
