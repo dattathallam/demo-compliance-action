@@ -11,7 +11,10 @@
 #
 # A Markdown step summary is written to GITHUB_STEP_SUMMARY with:
 #   - A top-level table showing each action's status at a glance
+#     (Action | Version | Type | Parent | Status | Notes)
 #   - Per-action detail sections showing resolved versions and rejection reasons
+#   - For floating / semver / branch refs, Notes show the downloaded compliant
+#     SHA and, when different, the SHA currently at HEAD.
 set -euo pipefail
 
 MOCK_SERVER_URL="${INPUT_MOCK_SERVER_URL}"
@@ -55,6 +58,19 @@ is_version_tag() {
 }
 
 short_sha() { echo "${1:0:8}"; }
+
+resolve_action_ref_sha() {
+  local action_name="$1" ref="$2"
+  if is_sha "$ref"; then
+    echo "$ref"
+    return
+  fi
+
+  local owner="${action_name%%/*}"
+  local repo_path="${action_name#*/}"
+  local repo="${repo_path%%/*}"
+  GH_TOKEN="$GITHUB_TOKEN" gh api "repos/$owner/$repo/commits/$ref" --jq '.sha'
+}
 
 fmt_date() {
   # Turn RFC3339 "2024-01-15T10:30:00Z" into "2024-01-15"
@@ -103,11 +119,19 @@ replace_action() {
 
 # ── curation check (SHA) ─────────────────────────────────────────────────────
 
+# Parent column cell: action name or em-dash when top-level.
+parent_cell() {
+  if [[ -n "${1:-}" ]]; then
+    echo "\`$1\`"
+  else
+    echo "—"
+  fi
+}
+
 curation_check() {
-  local action_name="$1" owner="$2" repo="$3" sha="$4" action_dir="$5" parent_note="${6:-}"
+  local action_name="$1" owner="$2" repo="$3" sha="$4" action_dir="$5" parent="${6:-}"
   local short; short=$(short_sha "$sha")
-  local dep_suffix=""
-  [[ -n "$parent_note" ]] && dep_suffix=" · $parent_note"
+  local parent_col; parent_col=$(parent_cell "$parent")
 
   echo "  type: SHA → POST /api/curation"
 
@@ -117,7 +141,7 @@ curation_check() {
       "repos/$owner/$repo/commits/$sha" \
       --jq '.commit.committer.date' 2>/dev/null); then
     echo "::error::[$action_name] Could not fetch commit info for $short…"
-    trow "| \`$action_name\` | \`${short}…\` | SHA | ❌ Error | Could not fetch commit metadata${dep_suffix} |"
+    trow "| \`$action_name\` | \`${short}…\` | SHA | $parent_col | ❌ Error | Could not fetch commit metadata |"
     detail ""
     detail "<details><summary><b><code>$action_name</code> @ <code>${short}…</code></b> — ❌ Error</summary>"
     detail ""
@@ -149,7 +173,7 @@ curation_check() {
     200)
       replace_action "$action_dir" "$download_url" "$action_name"
       echo "::notice::[$action_name@${short}…] approved"
-      trow "| \`$action_name\` | \`${short}…\` | SHA | ✅ Approved | Committed $(fmt_date "$release_date")${dep_suffix} |"
+      trow "| \`$action_name\` | \`${short}…\` | SHA | $parent_col | ✅ Approved | Compliant action. All policies satisfied |"
       detail ""
       detail "<details><summary><b><code>$action_name</code> @ <code>${short}…</code></b> — ✅ Approved</summary>"
       detail ""
@@ -158,8 +182,7 @@ curation_check() {
       detail "| Type | SHA (pinned commit) |"
       detail "| Commit date | \`$release_date\` |"
       detail "| Policy | Immaturity (min age ${MIN_AGE_DAYS}d) — **passed** |"
-      detail "| Replaced with | \`${short}…\` (same SHA, verified compliant) |"
-      [[ -n "$parent_note" ]] && detail "| Brought in by | $parent_note |"
+      [[ -n "$parent" ]] && detail "| Parent | \`$parent\` |"
       detail ""
       detail "</details>"
       ;;
@@ -167,7 +190,7 @@ curation_check() {
       local reason
       reason=$(jq -r '.reason // "policy rejected"' "$tmp_body" 2>/dev/null || echo "policy rejected")
       echo "::error::[$action_name@${short}…] REJECTED — $reason"
-      trow "| \`$action_name\` | \`${short}…\` | SHA | ❌ Rejected | $reason${dep_suffix} |"
+      trow "| \`$action_name\` | \`${short}…\` | SHA | $parent_col | ❌ Rejected | Version blocked due to policy violations |"
       detail ""
       detail "<details open><summary><b><code>$action_name</code> @ <code>${short}…</code></b> — ❌ Rejected</summary>"
       detail ""
@@ -177,14 +200,14 @@ curation_check() {
       detail "| Commit date | \`$release_date\` |"
       detail "| Policy | Immaturity (min age ${MIN_AGE_DAYS}d) — **failed** |"
       detail "| Reason | $reason |"
-      [[ -n "$parent_note" ]] && detail "| Brought in by | $parent_note |"
+      [[ -n "$parent" ]] && detail "| Parent | \`$parent\` |"
       detail ""
       detail "</details>"
       VIOLATIONS_FOUND=true
       ;;
     *)
       echo "::warning::[$action_name@${short}…] curation API returned HTTP $status_code"
-      trow "| \`$action_name\` | \`${short}…\` | SHA | ⚠️ Error | Curation API HTTP $status_code${dep_suffix} |"
+      trow "| \`$action_name\` | \`${short}…\` | SHA | $parent_col | ⚠️ Error | Curation API HTTP $status_code |"
       detail ""
       detail "<details><summary><b><code>$action_name</code> @ <code>${short}…</code></b> — ⚠️ Error</summary>"
       detail ""
@@ -200,9 +223,8 @@ curation_check() {
 # ── versions check (tag or branch) ───────────────────────────────────────────
 
 versions_check() {
-  local action_name="$1" ref="$2" kind="$3" action_dir="$4" parent_note="${5:-}"
-  local dep_suffix=""
-  [[ -n "$parent_note" ]] && dep_suffix=" · $parent_note"
+  local action_name="$1" ref="$2" kind="$3" action_dir="$4" parent="${5:-}"
+  local parent_col; parent_col=$(parent_cell "$parent")
 
   echo "  type: $kind → POST /api/versions"
 
@@ -221,9 +243,18 @@ versions_check() {
     -H "X-Immaturity-Days: $MIN_AGE_DAYS" \
     -d "$payload")
 
+  local kind_label
+  if [[ "$kind" == "tag" ]] && [[ "$ref" =~ \. ]]; then
+    kind_label="Semver"
+  elif [[ "$kind" == "tag" ]]; then
+    kind_label="Floating"
+  else
+    kind_label="Branch"
+  fi
+
   if [[ "$status_code" != "200" ]]; then
     echo "::error::[$action_name@$ref] versions API returned HTTP $status_code"
-    trow "| \`$action_name\` | \`$ref\` | $kind | ❌ Error | Versions API HTTP $status_code |"
+    trow "| \`$action_name\` | \`$ref\` | $kind_label | $parent_col | ❌ Error | Versions API HTTP $status_code |"
     detail ""
     detail "<details><summary><b><code>$action_name</code> @ <code>$ref</code></b> — ❌ Error</summary>"
     detail ""
@@ -249,20 +280,9 @@ versions_check() {
   latest_date=$(echo "$versions_json" | jq -r '.versions[0].releaseDate // ""')
   latest_url=$(echo "$versions_json" | jq -r '.versions[0].downloadUrl // ""')
 
-  local kind_label
-  if [[ "$kind" == "tag" ]] && [[ "$ref" =~ \. ]]; then
-    kind_label="Specific tag"
-  elif [[ "$kind" == "tag" ]]; then
-    kind_label="Floating tag"
-  else
-    kind_label="Branch"
-  fi
-
   if [[ "$count" -eq 0 ]]; then
     echo "::error::[$action_name@$ref] REJECTED — no policy-compliant versions found"
-    local cur_note=""
-    [[ -n "$current_version" ]] && cur_note=" (runner had: \`$current_version\` — $(fmt_date "$current_date"))"
-    trow "| \`$action_name\` | \`$ref\` | $kind_label | ❌ Rejected | No compliant version found${cur_note}${dep_suffix} |"
+    trow "| \`$action_name\` | \`$ref\` | $kind_label | $parent_col | ❌ Rejected | No compliant version found for \`$ref\` |"
 
     detail ""
     detail "<details open><summary><b><code>$action_name</code> @ <code>$ref</code></b> ($kind_label) — ❌ Rejected</summary>"
@@ -286,29 +306,33 @@ versions_check() {
   fi
 
   local notes_col resolved_label
-  if [[ "$kind" == "tag" && ! "$ref" =~ \. ]]; then
-    if [[ "$current_version" != "$latest_version" && -n "$current_version" ]]; then
-      notes_col="Runner had: \`$current_version\` ($(fmt_date "$current_date")) → Pinned to: \`$latest_version\` ($(fmt_date "$latest_date"))"
-    else
-      notes_col="Runner had: \`$current_version\` → Compliant: \`$latest_version\` ($(fmt_date "$latest_date"))"
-    fi
-    resolved_label="Floating tag \`$ref\` resolved to \`$latest_version\` as the latest policy-compliant release ($(fmt_date "$latest_date"))."
-  elif [[ "$kind" == "tag" ]]; then
-    notes_col="Runner had: \`$current_version\` ($(fmt_date "$current_date")) — Compliant ✅"
-    resolved_label="Specific tag \`$ref\` is policy-compliant. Released $(fmt_date "$latest_date") (min age: ${MIN_AGE_DAYS}d)."
+  local downloaded_sha head_sha
+  if [[ "$kind" == "branch" ]]; then
+    downloaded_sha="$latest_version"
+    head_sha="$current_version"
   else
-    local short_cur="${current_version:0:8}" short_pin="${latest_version:0:8}"
-    if [[ "$current_version" != "$latest_version" && -n "$current_version" ]]; then
-      notes_col="Runner had: \`${short_cur}…\` ($(fmt_date "$current_date")) → Pinned to: \`${short_pin}…\` ($(fmt_date "$latest_date"))"
-    else
-      notes_col="Runner had: \`${short_cur}…\` → Compliant: \`${short_pin}…\` ($(fmt_date "$latest_date"))"
-    fi
-    resolved_label="Branch \`$ref\` resolved to commit \`$latest_version\` as the latest policy-compliant commit ($(fmt_date "$latest_date"))."
+    # Floating / Semver tags return tag names — resolve to commit SHAs for notes.
+    downloaded_sha=$(resolve_action_ref_sha "$action_name" "$latest_version")
+    head_sha=$(resolve_action_ref_sha "$action_name" "$current_version")
+  fi
+
+  if [[ "$downloaded_sha" == "$head_sha" ]]; then
+    notes_col="Downloaded the action version \`SHA:$(short_sha "$downloaded_sha")…\`"
+  else
+    notes_col="Downloaded the action version \`SHA:$(short_sha "$downloaded_sha")…\`<br>The HEAD version is \`SHA:$(short_sha "$head_sha")…\`"
+  fi
+
+  if [[ "$kind" == "tag" && ! "$ref" =~ \. ]]; then
+    resolved_label="Floating tag \`$ref\` resolved to compliant \`$latest_version\` ($(fmt_date "$latest_date")); its latest release is \`$current_version\` ($(fmt_date "$current_date"))."
+  elif [[ "$kind" == "tag" ]]; then
+    resolved_label="Semver tag \`$ref\` resolved to compliant \`$latest_version\` ($(fmt_date "$latest_date")); its latest release is \`$current_version\` ($(fmt_date "$current_date"))."
+  else
+    resolved_label="Branch \`$ref\` resolved to compliant commit \`$latest_version\` ($(fmt_date "$latest_date")); its latest commit is \`$current_version\` ($(fmt_date "$current_date"))."
   fi
 
   replace_action "$action_dir" "$latest_url" "$action_name"
   echo "::notice::[$action_name@$ref] approved — $notes_col"
-  trow "| \`$action_name\` | \`$ref\` | $kind_label | ✅ Approved | ${notes_col}${dep_suffix} |"
+  trow "| \`$action_name\` | \`$ref\` | $kind_label | $parent_col | ✅ Approved | ${notes_col} |"
 
   detail ""
   detail "<details><summary><b><code>$action_name</code> @ <code>$ref</code></b> ($kind_label) — ✅ Approved</summary>"
@@ -317,11 +341,10 @@ versions_check() {
   detail ""
   detail "| Field | Value |"
   detail "|-------|-------|"
-  detail "| Runner had (latest) | \`$current_version\` ($(fmt_date "$current_date")) |"
-  detail "| Pinned to (compliant) | \`$latest_version\` ($(fmt_date "$latest_date")) |"
+  detail "| Latest | \`$current_version\` ($(fmt_date "$current_date")) |"
+  detail "| Resolved to (compliant) | \`$latest_version\` ($(fmt_date "$latest_date")) |"
   detail "| Policy | Immaturity (min age ${MIN_AGE_DAYS}d) — **passed** |"
-  detail "| Replaced with | \`$latest_version\` ✅ |"
-  [[ -n "$parent_note" ]] && detail "| Brought in by | $parent_note |"
+  [[ -n "$parent" ]] && detail "| Parent | \`$parent\` |"
   detail ""
   detail "</details>"
 }
@@ -329,18 +352,18 @@ versions_check() {
 # ── per-action dispatcher ────────────────────────────────────────────────────
 
 check_action() {
-  local owner="$1" repo="$2" ref="$3" action_dir="$4" parent_note="${5:-}" display_name="${6:-}"
+  local owner="$1" repo="$2" ref="$3" action_dir="$4" parent="${5:-}" display_name="${6:-}"
   local action_name="${display_name:-$owner/$repo}"
 
   echo ""
   echo "Checking: $action_name @ $ref"
 
   if is_sha "$ref"; then
-    curation_check "$action_name" "$owner" "$repo" "$ref" "$action_dir" "$parent_note"
+    curation_check "$action_name" "$owner" "$repo" "$ref" "$action_dir" "$parent"
   elif is_version_tag "$ref"; then
-    versions_check "$action_name" "$ref" "tag" "$action_dir" "$parent_note"
+    versions_check "$action_name" "$ref" "tag" "$action_dir" "$parent"
   else
-    versions_check "$action_name" "$ref" "branch" "$action_dir" "$parent_note"
+    versions_check "$action_name" "$ref" "branch" "$action_dir" "$parent"
   fi
 }
 
@@ -430,7 +453,7 @@ if [[ ! -d "$ACTIONS_DIR" ]]; then
   echo "::warning::Actions directory not found at $ACTIONS_DIR — nothing to check"
   echo "violations_found=false" >> "$GITHUB_OUTPUT"
   {
-    echo "## 🔍 Action Compliance Report"
+    echo "## 🔍 Action Curation Report"
     echo ""
     echo "> ⚠️ No actions directory found at \`$ACTIONS_DIR\`. Nothing to check."
   } >> "$GITHUB_STEP_SUMMARY"
@@ -472,15 +495,16 @@ while IFS= read -r action_dir; do
 
   # Detect transitive dependencies, find their parent, and resolve the actual
   # action path (which may include a subdirectory, e.g. actions/cache/restore).
-  parent_note=""
+  parent=""
   display_name="$owner/$repo"
   if [[ -n "$DIRECT_ACTIONS" ]] && ! is_direct_action "$owner" "$repo" "$ref"; then
     parent_info="$(find_parent_and_ref "$owner" "$repo")"
-    parent="$(echo "$parent_info" | sed -n '1p')"
+    parent_ref="$(echo "$parent_info" | sed -n '1p')"
     actual_action_ref="$(echo "$parent_info" | sed -n '2p')"
 
-    if [[ -n "$parent" ]]; then
-      parent_note="transitive dep of \`$parent\`"
+    if [[ -n "$parent_ref" ]]; then
+      # Parent column shows owner/repo (without @ref), matching the report mockup.
+      parent="${parent_ref%%@*}"
       # If the parent used a subdirectory ref (e.g. actions/cache/restore@SHA),
       # show the full path instead of just the repo name.
       actual_action_path="${actual_action_ref%@*}"
@@ -488,12 +512,12 @@ while IFS= read -r action_dir; do
         display_name="$actual_action_path"
       fi
     else
-      parent_note="transitive dep (parent unknown)"
+      parent="(unknown)"
     fi
-    echo "  [transitive] ${display_name}@$ref — $parent_note"
+    echo "  [transitive] ${display_name}@$ref — parent: ${parent}"
   fi
 
-  check_action "$owner" "$repo" "$ref" "$action_dir" "$parent_note" "$display_name"
+  check_action "$owner" "$repo" "$ref" "$action_dir" "$parent" "$display_name"
 
 done < <(find "$ACTIONS_DIR" -mindepth 3 -maxdepth 3 -type d 2>/dev/null | sort)
 
@@ -509,7 +533,7 @@ if [[ "$VIOLATIONS_FOUND" == "true" ]]; then
 fi
 
 {
-  echo "## ${overall_icon} Action Compliance Report"
+  echo "## ${overall_icon} Action Curation Report"
   echo ""
   echo "| Setting | Value |"
   echo "|---------|-------|"
@@ -519,13 +543,17 @@ fi
   echo ""
   echo "### At a Glance"
   echo ""
-  echo "| Action | Version | Type | Status | Notes |"
-  echo "|--------|---------|------|--------|-------|"
+  echo "| Action | Version | Type | Parent | Status | Notes |"
+  echo "|--------|---------|------|--------|--------|-------|"
   cat "$SUMMARY_TABLE"
   echo ""
   echo "### Details"
   echo ""
   cat "$SUMMARY_DETAIL"
+  echo ""
+  echo "> **Why do I see more actions?**"
+  echo ">"
+  echo "> Third-party actions can internally reference other actions in their \`action.yml\`. GitHub downloads these into \`_work/_actions/\` even though they are not visible in your workflow YAML."
   echo ""
   echo "---"
   echo "_${overall_label}_"
