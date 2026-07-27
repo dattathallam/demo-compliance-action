@@ -4,23 +4,33 @@
 # the compliance mock server. Transitive dependencies pulled in by composite
 # actions are skipped.
 #
-# Version routing:
-#   SHA (40 hex chars) → POST /api/curation   (direct policy check on that commit)
-#   tag (v4, v4.1.1)   → POST /api/versions   (server resolves + filters by policy)
-#   branch (main, …)   → POST /api/versions   (server fetches last 10 commits + policy)
+# All version resolution now happens server-side. This action classifies each
+# ref only to pick the right endpoint, then trusts the server's verdict and,
+# for tags/branches, the tarball it streams back for the compliant version:
+#
+#   SHA (40 hex chars) → HEAD /artifactory/api/vcs/downloadCommit/…   (200/403 verdict)
+#   tag (v4, v4.1.1)   → GET  /artifactory/api/vcs/downloadTag/…      (tarball of compliant release)
+#   branch (main, …)   → GET  /artifactory/api/vcs/downloadBranch/…   (tarball of compliant commit)
+#
+# The server echoes the version it resolved to in the X-Resolved-Version /
+# X-Resolved-Date response headers, and any rejection reason in
+# X-Compliance-Reason. A pinned SHA that passes needs no replacement — the
+# runner already has that exact commit — so only tag/branch refs are re-downloaded.
 #
 # A Markdown step summary is written to GITHUB_STEP_SUMMARY with:
 #   - A top-level table showing each action's status at a glance
 #     (Action | Version | Type | Parent | Status | Notes)
-#   - Per-action detail sections showing resolved versions and rejection reasons
-#   - For floating / semver / branch refs, Notes show the downloaded compliant
-#     SHA and, when different, the SHA currently at HEAD.
+#   - Per-action detail sections showing the resolved version and rejection reasons
 set -euo pipefail
 
 MOCK_SERVER_URL="${INPUT_MOCK_SERVER_URL}"
 GITHUB_TOKEN="${INPUT_GITHUB_TOKEN}"
 FAIL_ON_VIOLATION="${INPUT_FAIL_ON_VIOLATION:-true}"
 MIN_AGE_DAYS="${INPUT_MIN_AGE_DAYS:-7}"
+
+# The Artifactory VCS endpoints take a repository key that the mock server
+# ignores; {userOrg}/{repo} carries the action identity. Any value works here.
+REPO_KEY="github-remote"
 
 # _work/_actions lives one level above RUNNER_WORKSPACE (/home/runner/work/repo)
 ACTIONS_DIR="$(dirname "${RUNNER_WORKSPACE}")/_actions"
@@ -39,7 +49,7 @@ VIOLATIONS_FOUND=false
 
 # Two temp files that are assembled into GITHUB_STEP_SUMMARY at the end:
 #   SUMMARY_TABLE  — one table row per action  (the at-a-glance overview)
-#   SUMMARY_DETAIL — one collapsible section per action (resolved versions, reasons)
+#   SUMMARY_DETAIL — one collapsible section per action (resolved version, reasons)
 SUMMARY_TABLE=$(mktemp)
 SUMMARY_DETAIL=$(mktemp)
 
@@ -59,65 +69,17 @@ is_version_tag() {
 
 short_sha() { echo "${1:0:8}"; }
 
-resolve_action_ref_sha() {
-  local action_name="$1" ref="$2"
-  if is_sha "$ref"; then
-    echo "$ref"
-    return
-  fi
-
-  local owner="${action_name%%/*}"
-  local repo_path="${action_name#*/}"
-  local repo="${repo_path%%/*}"
-  GH_TOKEN="$GITHUB_TOKEN" gh api "repos/$owner/$repo/commits/$ref" --jq '.sha'
-}
-
 fmt_date() {
   # Turn RFC3339 "2024-01-15T10:30:00Z" into "2024-01-15"
   echo "${1%%T*}"
 }
 
-# Downloads a GitHub zipball and replaces the contents of action_dir with it.
-# GitHub zips always contain a single top-level directory (owner-repo-sha/);
-# we copy its contents into action_dir so the runner picks up the new code.
-replace_action() {
-  local action_dir="$1" download_url="$2" action_name="$3"
-  local tmp_zip tmp_extract inner_dir
-
-  echo "  replacing: $action_dir"
-
-  tmp_zip=$(mktemp)
-  tmp_extract=$(mktemp -d)
-
-  if ! curl -s -L -f -o "$tmp_zip" \
-      -H "Authorization: Bearer $GITHUB_TOKEN" \
-      "$download_url"; then
-    echo "::warning::[$action_name] Failed to download compliant version zip from $download_url"
-    rm -f "$tmp_zip"; rm -rf "$tmp_extract"
-    return 1
-  fi
-
-  if ! unzip -q "$tmp_zip" -d "$tmp_extract" 2>/dev/null; then
-    echo "::warning::[$action_name] Failed to extract downloaded zip"
-    rm -f "$tmp_zip"; rm -rf "$tmp_extract"
-    return 1
-  fi
-
-  inner_dir=$(find "$tmp_extract" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | head -1)
-  if [[ -z "$inner_dir" ]]; then
-    echo "::warning::[$action_name] Unexpected zip structure — no inner directory found"
-    rm -f "$tmp_zip"; rm -rf "$tmp_extract"
-    return 1
-  fi
-
-  find "$action_dir" -mindepth 1 -delete
-  cp -r "$inner_dir/." "$action_dir/"
-
-  rm -f "$tmp_zip"; rm -rf "$tmp_extract"
-  echo "  replaced successfully"
+# header_value extracts a response header (case-insensitive) from a curl -D dump.
+header_value() {
+  local file="$1" name="$2"
+  grep -i "^${name}:" "$file" 2>/dev/null | tail -1 \
+    | sed "s/^[^:]*:[[:space:]]*//" | tr -d '\r'
 }
-
-# ── curation check (SHA) ─────────────────────────────────────────────────────
 
 # Parent column cell: action name or em-dash when top-level.
 parent_cell() {
@@ -128,67 +90,77 @@ parent_cell() {
   fi
 }
 
-curation_check() {
-  local action_name="$1" owner="$2" repo="$3" sha="$4" action_dir="$5" parent="${6:-}"
+# Extracts a GitHub source tarball (.tar.gz) over the current action directory.
+# GitHub tarballs contain a single top-level directory (owner-repo-sha/); its
+# contents replace action_dir so the runner picks up the compliant code.
+replace_action_from_tarball() {
+  local action_dir="$1" tmp_tar="$2" action_name="$3"
+  local tmp_extract inner_dir
+
+  echo "  replacing: $action_dir"
+
+  tmp_extract=$(mktemp -d)
+  if ! tar -xzf "$tmp_tar" -C "$tmp_extract" 2>/dev/null; then
+    echo "::warning::[$action_name] Failed to extract downloaded tarball"
+    rm -rf "$tmp_extract"
+    return 1
+  fi
+
+  inner_dir=$(find "$tmp_extract" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | head -1)
+  if [[ -z "$inner_dir" ]]; then
+    echo "::warning::[$action_name] Unexpected tarball structure — no inner directory found"
+    rm -rf "$tmp_extract"
+    return 1
+  fi
+
+  find "$action_dir" -mindepth 1 -delete
+  cp -r "$inner_dir/." "$action_dir/"
+
+  rm -rf "$tmp_extract"
+  echo "  replaced successfully"
+}
+
+# ── commit check (SHA) ───────────────────────────────────────────────────────
+
+# A pinned SHA is already what the runner downloaded, so a passing check needs
+# no replacement — we only need the server's yes/no verdict via a HEAD request.
+commit_check() {
+  local action_name="$1" owner="$2" repo="$3" sha="$4" parent="${5:-}"
   local short; short=$(short_sha "$sha")
   local parent_col; parent_col=$(parent_cell "$parent")
 
-  echo "  type: SHA → POST /api/curation"
+  echo "  type: SHA → HEAD /artifactory/api/vcs/downloadCommit"
 
-  # Fetch commit metadata so we can supply releaseDate to the curation API.
-  local release_date
-  if ! release_date=$(GH_TOKEN="$GITHUB_TOKEN" gh api \
-      "repos/$owner/$repo/commits/$sha" \
-      --jq '.commit.committer.date' 2>/dev/null); then
-    echo "::error::[$action_name] Could not fetch commit info for $short…"
-    trow "| \`$action_name\` | \`${short}…\` | SHA | $parent_col | ❌ Error | Could not fetch commit metadata |"
-    detail ""
-    detail "<details><summary><b><code>$action_name</code> @ <code>${short}…</code></b> — ❌ Error</summary>"
-    detail ""
-    detail "Could not retrieve commit metadata from GitHub. Check that the token has **read** access to the repository."
-    detail ""
-    detail "</details>"
-    VIOLATIONS_FOUND=true
-    return
-  fi
-
-  local download_url="https://api.github.com/repos/$owner/$repo/zipball/$sha"
-  local payload
-  payload=$(jq -n \
-    --arg u "$download_url" \
-    --arg v "$sha" \
-    --arg d "$release_date" \
-    '{downloadUrl: $u, version: $v, releaseDate: $d}')
-
-  local tmp_body; tmp_body=$(mktemp)
+  local hdr; hdr=$(mktemp)
   local status_code
-  status_code=$(curl -s -o "$tmp_body" -w "%{http_code}" \
-    -X POST "${MOCK_SERVER_URL}/api/curation" \
-    -H "Content-Type: application/json" \
+  status_code=$(curl -s -o /dev/null -D "$hdr" -w "%{http_code}" -I \
+    "${MOCK_SERVER_URL}/artifactory/api/vcs/downloadCommit/${REPO_KEY}/${owner}/${repo}/${sha}" \
     -H "X-GitHub-Token: $GITHUB_TOKEN" \
-    -H "X-Immaturity-Days: $MIN_AGE_DAYS" \
-    -d "$payload")
+    -H "X-Immaturity-Days: $MIN_AGE_DAYS")
+
+  local commit_date reason
+  commit_date=$(header_value "$hdr" "X-Resolved-Date")
+  reason=$(header_value "$hdr" "X-Compliance-Reason")
+  rm -f "$hdr"
 
   case "$status_code" in
     200)
-      replace_action "$action_dir" "$download_url" "$action_name"
       echo "::notice::[$action_name@${short}…] approved"
-      trow "| \`$action_name\` | \`${short}…\` | SHA | $parent_col | ✅ Approved | Compliant action. All policies satisfied |"
+      trow "| \`$action_name\` | \`${short}…\` | SHA | $parent_col | ✅ Approved | Pinned commit is compliant; no replacement needed |"
       detail ""
       detail "<details><summary><b><code>$action_name</code> @ <code>${short}…</code></b> — ✅ Approved</summary>"
       detail ""
       detail "| Field | Value |"
       detail "|-------|-------|"
       detail "| Type | SHA (pinned commit) |"
-      detail "| Commit date | \`$release_date\` |"
+      detail "| Commit date | \`${commit_date:-unknown}\` |"
       detail "| Policy | Immaturity (min age ${MIN_AGE_DAYS}d) — **passed** |"
       [[ -n "$parent" ]] && detail "| Parent | \`$parent\` |"
       detail ""
       detail "</details>"
       ;;
     403)
-      local reason
-      reason=$(jq -r '.reason // "policy rejected"' "$tmp_body" 2>/dev/null || echo "policy rejected")
+      : "${reason:=policy rejected}"
       echo "::error::[$action_name@${short}…] REJECTED — $reason"
       trow "| \`$action_name\` | \`${short}…\` | SHA | $parent_col | ❌ Rejected | Version blocked due to policy violations |"
       detail ""
@@ -197,7 +169,7 @@ curation_check() {
       detail "| Field | Value |"
       detail "|-------|-------|"
       detail "| Type | SHA (pinned commit) |"
-      detail "| Commit date | \`$release_date\` |"
+      detail "| Commit date | \`${commit_date:-unknown}\` |"
       detail "| Policy | Immaturity (min age ${MIN_AGE_DAYS}d) — **failed** |"
       detail "| Reason | $reason |"
       [[ -n "$parent" ]] && detail "| Parent | \`$parent\` |"
@@ -206,147 +178,131 @@ curation_check() {
       VIOLATIONS_FOUND=true
       ;;
     *)
-      echo "::warning::[$action_name@${short}…] curation API returned HTTP $status_code"
-      trow "| \`$action_name\` | \`${short}…\` | SHA | $parent_col | ⚠️ Error | Curation API HTTP $status_code |"
+      echo "::warning::[$action_name@${short}…] downloadCommit API returned HTTP $status_code"
+      trow "| \`$action_name\` | \`${short}…\` | SHA | $parent_col | ⚠️ Error | downloadCommit API HTTP $status_code |"
       detail ""
       detail "<details><summary><b><code>$action_name</code> @ <code>${short}…</code></b> — ⚠️ Error</summary>"
       detail ""
-      detail "Curation API returned an unexpected HTTP **$status_code**."
+      detail "downloadCommit API returned an unexpected HTTP **$status_code**."
+      detail ""
+      detail "</details>"
+      ;;
+  esac
+}
+
+# ── download check (tag or branch) ───────────────────────────────────────────
+
+# Calls a download endpoint that resolves the ref, applies policy, and streams
+# the tarball of the compliant version. The action performs no resolution of
+# its own — it extracts whatever the server returns.
+download_check() {
+  local action_name="$1" owner="$2" repo="$3" ref="$4" \
+        endpoint="$5" kind_label="$6" action_dir="$7" parent="${8:-}"
+  local parent_col; parent_col=$(parent_cell "$parent")
+
+  echo "  type: $kind_label → GET /artifactory/api/vcs/$endpoint"
+
+  local tmp_tar hdr status_code
+  tmp_tar=$(mktemp); hdr=$(mktemp)
+  status_code=$(curl -s -o "$tmp_tar" -D "$hdr" -w "%{http_code}" \
+    "${MOCK_SERVER_URL}/artifactory/api/vcs/${endpoint}/${REPO_KEY}/${owner}/${repo}/${ref}" \
+    -H "X-GitHub-Token: $GITHUB_TOKEN" \
+    -H "X-Immaturity-Days: $MIN_AGE_DAYS")
+
+  local resolved resolved_date reason current_latest current_latest_date
+  resolved=$(header_value "$hdr" "X-Resolved-Version")
+  resolved_date=$(header_value "$hdr" "X-Resolved-Date")
+  reason=$(header_value "$hdr" "X-Compliance-Reason")
+  current_latest=$(header_value "$hdr" "X-Current-Latest")
+  current_latest_date=$(header_value "$hdr" "X-Current-Latest-Date")
+  rm -f "$hdr"
+
+  case "$status_code" in
+    200)
+      replace_action_from_tarball "$action_dir" "$tmp_tar" "$action_name"
+
+      local notes_col resolved_display latest_display
+      if [[ "$endpoint" == "downloadBranch" ]]; then
+        resolved_display="\`SHA:$(short_sha "$resolved")…\`"
+        latest_display="\`SHA:$(short_sha "$current_latest")…\`"
+        notes_col="Downloaded compliant commit ${resolved_display}"
+      else
+        resolved_display="\`$resolved\`"
+        latest_display="\`$current_latest\`"
+        notes_col="Downloaded compliant version ${resolved_display}"
+      fi
+
+      # When the compliant version isn't the latest available, surface the gap.
+      local newer=false
+      if [[ -n "$current_latest" && "$current_latest" != "$resolved" ]]; then
+        newer=true
+        notes_col="${notes_col}<br>Latest available is ${latest_display}"
+      fi
+
+      echo "::notice::[$action_name@$ref] approved — $notes_col"
+      trow "| \`$action_name\` | \`$ref\` | $kind_label | $parent_col | ✅ Approved | ${notes_col} |"
+      detail ""
+      detail "<details><summary><b><code>$action_name</code> @ <code>$ref</code></b> ($kind_label) — ✅ Approved</summary>"
+      detail ""
+      if [[ "$newer" == "true" ]]; then
+        detail "\`$ref\` resolved to compliant ${resolved_display} ($(fmt_date "$resolved_date")); its latest available is ${latest_display} ($(fmt_date "$current_latest_date"))."
+      else
+        detail "\`$ref\` resolved to compliant ${resolved_display} ($(fmt_date "$resolved_date"))."
+      fi
+      detail ""
+      detail "| Field | Value |"
+      detail "|-------|-------|"
+      [[ -n "$current_latest" ]] && detail "| Latest available | ${latest_display} ($(fmt_date "$current_latest_date")) |"
+      detail "| Resolved to (compliant) | ${resolved_display} ($(fmt_date "$resolved_date")) |"
+      detail "| Policy | Immaturity (min age ${MIN_AGE_DAYS}d) — **passed** |"
+      [[ -n "$parent" ]] && detail "| Parent | \`$parent\` |"
+      detail ""
+      detail "</details>"
+      ;;
+    403)
+      : "${reason:=all resolved versions were released too recently}"
+      echo "::error::[$action_name@$ref] REJECTED — $reason"
+      trow "| \`$action_name\` | \`$ref\` | $kind_label | $parent_col | ❌ Rejected | No compliant version found for \`$ref\` |"
+      detail ""
+      detail "<details open><summary><b><code>$action_name</code> @ <code>$ref</code></b> ($kind_label) — ❌ Rejected</summary>"
+      detail ""
+      detail "> **No versions passed the immaturity policy (minimum age: ${MIN_AGE_DAYS} days).**"
+      detail "> $reason"
+      detail ">"
+      if [[ "$endpoint" == "downloadBranch" ]]; then
+        detail "> None of the recent commits on branch \`$ref\` are old enough."
+        detail "> Consider pinning to a specific tag or SHA instead of a branch."
+      else
+        detail "> Consider pinning to an older release that has aged past the ${MIN_AGE_DAYS}-day threshold."
+      fi
+      detail ""
+      detail "</details>"
+      VIOLATIONS_FOUND=true
+      ;;
+    404)
+      echo "::error::[$action_name@$ref] not found on server"
+      trow "| \`$action_name\` | \`$ref\` | $kind_label | $parent_col | ❌ Error | \`$ref\` not found for this action |"
+      detail ""
+      detail "<details><summary><b><code>$action_name</code> @ <code>$ref</code></b> ($kind_label) — ❌ Error</summary>"
+      detail ""
+      detail "The server could not find \`$ref\` for \`$action_name\` (HTTP 404). Check the ref exists in the repository."
+      detail ""
+      detail "</details>"
+      VIOLATIONS_FOUND=true
+      ;;
+    *)
+      echo "::warning::[$action_name@$ref] $endpoint API returned HTTP $status_code"
+      trow "| \`$action_name\` | \`$ref\` | $kind_label | $parent_col | ⚠️ Error | $endpoint API HTTP $status_code |"
+      detail ""
+      detail "<details><summary><b><code>$action_name</code> @ <code>$ref</code></b> ($kind_label) — ⚠️ Error</summary>"
+      detail ""
+      detail "$endpoint API returned HTTP **$status_code**. The server may be unreachable or the request was malformed."
       detail ""
       detail "</details>"
       ;;
   esac
 
-  rm -f "$tmp_body"
-}
-
-# ── versions check (tag or branch) ───────────────────────────────────────────
-
-versions_check() {
-  local action_name="$1" ref="$2" kind="$3" action_dir="$4" parent="${5:-}"
-  local parent_col; parent_col=$(parent_cell "$parent")
-
-  echo "  type: $kind → POST /api/versions"
-
-  local payload
-  payload=$(jq -n \
-    --arg a "$action_name" \
-    --arg v "$ref" \
-    '{action: $a, version: $v}')
-
-  local tmp_body; tmp_body=$(mktemp)
-  local status_code
-  status_code=$(curl -s -o "$tmp_body" -w "%{http_code}" \
-    -X POST "${MOCK_SERVER_URL}/api/versions" \
-    -H "Content-Type: application/json" \
-    -H "X-GitHub-Token: $GITHUB_TOKEN" \
-    -H "X-Immaturity-Days: $MIN_AGE_DAYS" \
-    -d "$payload")
-
-  local kind_label
-  if [[ "$kind" == "tag" ]] && [[ "$ref" =~ \. ]]; then
-    kind_label="Semver"
-  elif [[ "$kind" == "tag" ]]; then
-    kind_label="Floating"
-  else
-    kind_label="Branch"
-  fi
-
-  if [[ "$status_code" != "200" ]]; then
-    echo "::error::[$action_name@$ref] versions API returned HTTP $status_code"
-    trow "| \`$action_name\` | \`$ref\` | $kind_label | $parent_col | ❌ Error | Versions API HTTP $status_code |"
-    detail ""
-    detail "<details><summary><b><code>$action_name</code> @ <code>$ref</code></b> — ❌ Error</summary>"
-    detail ""
-    detail "Versions API returned HTTP **$status_code**. The server may be unreachable or the action repository could not be found."
-    detail ""
-    detail "</details>"
-    VIOLATIONS_FOUND=true
-    rm -f "$tmp_body"
-    return
-  fi
-
-  local count versions_json
-  count=$(jq '.versions | length' "$tmp_body" 2>/dev/null || echo 0)
-  versions_json=$(cat "$tmp_body")
-  rm -f "$tmp_body"
-
-  local current_version current_date
-  current_version=$(echo "$versions_json" | jq -r '.currentLatest.version // ""')
-  current_date=$(echo "$versions_json" | jq -r '.currentLatest.releaseDate // ""')
-
-  local latest_version latest_date latest_url
-  latest_version=$(echo "$versions_json" | jq -r '.versions[0].version // ""')
-  latest_date=$(echo "$versions_json" | jq -r '.versions[0].releaseDate // ""')
-  latest_url=$(echo "$versions_json" | jq -r '.versions[0].downloadUrl // ""')
-
-  if [[ "$count" -eq 0 ]]; then
-    echo "::error::[$action_name@$ref] REJECTED — no policy-compliant versions found"
-    trow "| \`$action_name\` | \`$ref\` | $kind_label | $parent_col | ❌ Rejected | No compliant version found for \`$ref\` |"
-
-    detail ""
-    detail "<details open><summary><b><code>$action_name</code> @ <code>$ref</code></b> ($kind_label) — ❌ Rejected</summary>"
-    detail ""
-    detail "> **No versions passed the immaturity policy (minimum age: ${MIN_AGE_DAYS} days).**"
-    detail "> All versions resolved from \`$ref\` were released too recently."
-
-    if [[ "$kind" == "tag" ]]; then
-      detail ">"
-      detail "> Consider pinning to an older release that has aged past the ${MIN_AGE_DAYS}-day threshold."
-    else
-      detail ">"
-      detail "> None of the 10 most recent commits on branch \`$ref\` are old enough."
-      detail "> Consider pinning to a specific tag or SHA instead of a branch."
-    fi
-
-    detail ""
-    detail "</details>"
-    VIOLATIONS_FOUND=true
-    return
-  fi
-
-  local notes_col resolved_label
-  local downloaded_sha head_sha
-  if [[ "$kind" == "branch" ]]; then
-    downloaded_sha="$latest_version"
-    head_sha="$current_version"
-  else
-    # Floating / Semver tags return tag names — resolve to commit SHAs for notes.
-    downloaded_sha=$(resolve_action_ref_sha "$action_name" "$latest_version")
-    head_sha=$(resolve_action_ref_sha "$action_name" "$current_version")
-  fi
-
-  if [[ "$downloaded_sha" == "$head_sha" ]]; then
-    notes_col="Downloaded the action version \`SHA:$(short_sha "$downloaded_sha")…\`"
-  else
-    notes_col="Downloaded the action version \`SHA:$(short_sha "$downloaded_sha")…\`<br>The HEAD version is \`SHA:$(short_sha "$head_sha")…\`"
-  fi
-
-  if [[ "$kind" == "tag" && ! "$ref" =~ \. ]]; then
-    resolved_label="Floating tag \`$ref\` resolved to compliant \`$latest_version\` ($(fmt_date "$latest_date")); its latest release is \`$current_version\` ($(fmt_date "$current_date"))."
-  elif [[ "$kind" == "tag" ]]; then
-    resolved_label="Semver tag \`$ref\` resolved to compliant \`$latest_version\` ($(fmt_date "$latest_date")); its latest release is \`$current_version\` ($(fmt_date "$current_date"))."
-  else
-    resolved_label="Branch \`$ref\` resolved to compliant commit \`$latest_version\` ($(fmt_date "$latest_date")); its latest commit is \`$current_version\` ($(fmt_date "$current_date"))."
-  fi
-
-  replace_action "$action_dir" "$latest_url" "$action_name"
-  echo "::notice::[$action_name@$ref] approved — $notes_col"
-  trow "| \`$action_name\` | \`$ref\` | $kind_label | $parent_col | ✅ Approved | ${notes_col} |"
-
-  detail ""
-  detail "<details><summary><b><code>$action_name</code> @ <code>$ref</code></b> ($kind_label) — ✅ Approved</summary>"
-  detail ""
-  detail "$resolved_label"
-  detail ""
-  detail "| Field | Value |"
-  detail "|-------|-------|"
-  detail "| Latest | \`$current_version\` ($(fmt_date "$current_date")) |"
-  detail "| Resolved to (compliant) | \`$latest_version\` ($(fmt_date "$latest_date")) |"
-  detail "| Policy | Immaturity (min age ${MIN_AGE_DAYS}d) — **passed** |"
-  [[ -n "$parent" ]] && detail "| Parent | \`$parent\` |"
-  detail ""
-  detail "</details>"
+  rm -f "$tmp_tar"
 }
 
 # ── per-action dispatcher ────────────────────────────────────────────────────
@@ -359,11 +315,13 @@ check_action() {
   echo "Checking: $action_name @ $ref"
 
   if is_sha "$ref"; then
-    curation_check "$action_name" "$owner" "$repo" "$ref" "$action_dir" "$parent"
+    commit_check "$action_name" "$owner" "$repo" "$ref" "$parent"
   elif is_version_tag "$ref"; then
-    versions_check "$action_name" "$ref" "tag" "$action_dir" "$parent"
+    local label
+    if [[ "$ref" =~ \. ]]; then label="Semver"; else label="Floating"; fi
+    download_check "$action_name" "$owner" "$repo" "$ref" "downloadTag" "$label" "$action_dir" "$parent"
   else
-    versions_check "$action_name" "$ref" "branch" "$action_dir" "$parent"
+    download_check "$action_name" "$owner" "$repo" "$ref" "downloadBranch" "Branch" "$action_dir" "$parent"
   fi
 }
 
