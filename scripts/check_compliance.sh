@@ -75,10 +75,13 @@ fmt_date() {
 }
 
 # header_value extracts a response header (case-insensitive) from a curl -D dump.
+# Trailing `|| true` keeps an absent header from failing the pipeline under
+# `set -o pipefail` (grep exits non-zero on no match), which would otherwise
+# abort the whole script via `set -e`.
 header_value() {
   local file="$1" name="$2"
   grep -i "^${name}:" "$file" 2>/dev/null | tail -1 \
-    | sed "s/^[^:]*:[[:space:]]*//" | tr -d '\r'
+    | sed "s/^[^:]*:[[:space:]]*//" | tr -d '\r' || true
 }
 
 # Parent column cell: action name or em-dash when top-level.
