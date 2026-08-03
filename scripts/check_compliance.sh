@@ -28,6 +28,14 @@ GITHUB_TOKEN="${INPUT_GITHUB_TOKEN}"
 FAIL_ON_VIOLATION="${INPUT_FAIL_ON_VIOLATION:-true}"
 MIN_AGE_DAYS="${INPUT_MIN_AGE_DAYS:-7}"
 
+# Allowlist patterns, normalised to one trimmed entry per line. Accepts either
+# newline- or comma-separated input; `#` starts a comment. Each match skips a
+# server round trip, and on a hosted runner that time is billed to the customer.
+ALLOWLIST="$(printf '%s' "${INPUT_ALLOWLIST:-}" \
+  | tr ',' '\n' \
+  | sed 's/#.*//; s/^[[:space:]]*//; s/[[:space:]]*$//' \
+  | grep -v '^$' || true)"
+
 # The Artifactory VCS endpoints take a repository key that the mock server
 # ignores; {userOrg}/{repo} carries the action identity. Any value works here.
 REPO_KEY="github-remote"
@@ -47,6 +55,13 @@ fi
 
 VIOLATIONS_FOUND=false
 
+# Counters behind the "cost" line in the report. The saving from the allowlist is
+# only meaningful if it is measured, so the report states how many actions were
+# checked, how many were skipped, and how long the loop took.
+CHECKED_COUNT=0
+ALLOWLISTED_COUNT=0
+START_TS=$(date +%s)
+
 # Two temp files that are assembled into GITHUB_STEP_SUMMARY at the end:
 #   SUMMARY_TABLE  — one table row per action  (the at-a-glance overview)
 #   SUMMARY_DETAIL — one collapsible section per action (resolved version, reasons)
@@ -61,6 +76,39 @@ detail() { echo "$1" >> "$SUMMARY_DETAIL"; }
 is_sha() {
   [[ "$1" =~ ^[0-9a-fA-F]{40}$ ]]
 }
+
+# allowlist:begin — scripts/allowlist_test.sh loads everything between these
+# markers, so the test exercises the shipped logic rather than a copy of it.
+lower() { printf '%s' "$1" | tr '[:upper:]' '[:lower:]'; }
+
+# is_allowlisted reports whether owner/repo@ref matches any allowlist pattern.
+# Matching is case-insensitive because GitHub treats owner and repo names that
+# way, so `Actions/Checkout` in a workflow must match an `actions/checkout` entry.
+#
+#   owner/repo        every ref of that action
+#   owner/repo@ref    one exact ref
+#   owner/*           every action under that owner
+is_allowlisted() {
+  local owner="$1" repo="$2" ref="$3"
+  [[ -z "$ALLOWLIST" ]] && return 1
+
+  local target_repo target_ref pat lc_pat
+  target_repo="$(lower "${owner}/${repo}")"
+  target_ref="${target_repo}@$(lower "$ref")"
+
+  # A here-string keeps the loop in the current shell, so `return` exits the
+  # function rather than only a subshell.
+  while IFS= read -r pat; do
+    lc_pat="$(lower "$pat")"
+    case "$lc_pat" in
+      */\*) [[ "${target_repo%%/*}" == "${lc_pat%/*}" ]] && return 0 ;;
+      *@*)  [[ "$target_ref" == "$lc_pat" ]]             && return 0 ;;
+      *)    [[ "$target_repo" == "$lc_pat" ]]            && return 0 ;;
+    esac
+  done <<< "$ALLOWLIST"
+  return 1
+}
+# allowlist:end
 
 is_version_tag() {
   local stripped="${1#v}"
@@ -454,6 +502,18 @@ while IFS= read -r action_dir; do
     fi
   fi
 
+  # Allowlisted actions short-circuit here — ahead of both the parent lookup
+  # (a find + grep across every downloaded action.yml) and the server round
+  # trip. Placing the check before the lookup is the point: it is what makes an
+  # allowlist entry actually cheap rather than merely quiet.
+  if is_allowlisted "$owner" "$repo" "$ref"; then
+    echo "Skipping allowlisted: $owner/$repo@$ref"
+    ALLOWLISTED_COUNT=$((ALLOWLISTED_COUNT + 1))
+    if is_sha "$ref"; then ref_display="$(short_sha "$ref")…"; else ref_display="$ref"; fi
+    trow "| \`$owner/$repo\` | \`$ref_display\` | — | — | ⏭️ Allowlisted | Trusted by \`allowlist\` input; not checked against the server |"
+    continue
+  fi
+
   # Detect transitive dependencies, find their parent, and resolve the actual
   # action path (which may include a subdirectory, e.g. actions/cache/restore).
   parent=""
@@ -479,8 +539,11 @@ while IFS= read -r action_dir; do
   fi
 
   check_action "$owner" "$repo" "$ref" "$action_dir" "$parent" "$display_name"
+  CHECKED_COUNT=$((CHECKED_COUNT + 1))
 
 done < <(find "$ACTIONS_DIR" -mindepth 3 -maxdepth 3 -type d 2>/dev/null | sort)
+
+ELAPSED=$(( $(date +%s) - START_TS ))
 
 echo ""
 
@@ -501,6 +564,9 @@ fi
   echo "| Policy | Immaturity — minimum age **${MIN_AGE_DAYS} days** |"
   echo "| Server | \`${MOCK_SERVER_URL}\` |"
   echo "| Workflow run | [#${GITHUB_RUN_NUMBER}](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}) |"
+  # Runner time is billed per minute on hosted runners, so the report states what
+  # this step cost and how much the allowlist saved.
+  echo "| Cost | **${ELAPSED}s** of runner time — ${CHECKED_COUNT} action(s) checked, ${ALLOWLISTED_COUNT} allowlisted |"
   echo ""
   echo "### At a Glance"
   echo ""

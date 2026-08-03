@@ -23,6 +23,23 @@ inputs:
       IMMATURITY_DAYS environment variable for this run.
     required: false
     default: '7'
+  allowlist:
+    description: >
+      Actions that are trusted without asking the server, one per line or comma
+      separated. Every entry skips a network round trip, which is billed runner
+      time on hosted runners, so this is the main lever for making the step
+      cheaper. Allowlisted actions still appear in the report, marked as skipped,
+      so the report never overstates what was actually checked.
+
+      Patterns (case-insensitive):
+        owner/repo        every ref of that action
+        owner/repo@ref    one exact ref
+        owner/*           every action under that owner
+
+      This action always skips itself regardless of this input — see the
+      self-identification block in scripts/check_compliance.sh.
+    required: false
+    default: ''
 
 outputs:
   violations_found:
@@ -40,4 +57,5 @@ runs:
         INPUT_GITHUB_TOKEN: ${{ inputs.github_token }}
         INPUT_FAIL_ON_VIOLATION: ${{ inputs.fail_on_violation }}
         INPUT_MIN_AGE_DAYS: ${{ inputs.min_age_days }}
+        INPUT_ALLOWLIST: ${{ inputs.allowlist }}
       run: bash "${{ github.action_path }}/scripts/check_compliance.sh"
